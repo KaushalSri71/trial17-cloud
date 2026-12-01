@@ -1,0 +1,21 @@
+name: connectivity-test
+
+# Manual only (no schedule). Checks whether NSE archives and Upstox public endpoints answer from a GitHub runner.
+# Logs metadata only; saves and publishes no market data.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run connectivity test
+        run: python -I -B connectivity_test.py
