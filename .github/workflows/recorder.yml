@@ -1,0 +1,109 @@
+name: recorder
+
+# Trial 17 passive recorder on GitHub-hosted runners (owner's approval of 2026-12-01).
+# Weekdays: 09:08 IST day phase (sampling until 15:00), 15:13 IST final phase (15:31 sweep, finalize, verify).
+# Manual start from the phone: Actions -> recorder -> Run workflow -> phase.
+# No trading, no orders, no broker login. Recorded data goes ONLY to the private repo trial17-data (deploy key that
+# can write to that one repo). Public logs show metadata only (verdicts and counts), never prices.
+on:
+  schedule:
+    - cron: "38 3 * * 1-5"     # 09:08 IST: day phase
+    - cron: "43 9 * * 1-5"     # 15:13 IST: final phase
+  workflow_dispatch:
+    inputs:
+      phase:
+        description: "preflight (checks only) | day | final"
+        required: true
+        default: preflight
+        type: choice
+        options: [preflight, day, final]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: recorder              # the two phases never overlap; a final run waits for a day run still going
+  cancel-in-progress: false
+
+jobs:
+  record:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355       # GitHub's limit is 6 hours per job
+    steps:
+      - name: Decide phase and session
+        id: p
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then P="${{ inputs.phase }}"
+          elif [ "${{ github.event.schedule }}" = "38 3 * * 1-5" ]; then P=day
+          else P=final; fi
+          echo "phase=$P" >> "$GITHUB_OUTPUT"
+          echo "session=$(TZ=Asia/Kolkata date +%F)" >> "$GITHUB_OUTPUT"
+          echo "phase $P, session $(TZ=Asia/Kolkata date +%F), started $(TZ=Asia/Kolkata date +%T) IST"
+
+      - uses: actions/checkout@v4
+
+      - name: Check out the private data repository
+        uses: actions/checkout@v4
+        with:
+          repository: KaushalSri71/trial17-data
+          ssh-key: ${{ secrets.DATA_DEPLOY_KEY }}
+          path: data
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install pinned dependencies
+        run: python -m pip install --quiet "pandas==2.2.3" "pyarrow==18.1.0"
+
+      - name: Record (pushes to the private repo every 30 minutes and at the end)
+        id: rec
+        env:
+          PHASE: ${{ steps.p.outputs.phase }}
+          SESSION: ${{ steps.p.outputs.session }}
+        run: |
+          git -C data config user.name "trial17-recorder"
+          git -C data config user.email "trial17-recorder@users.noreply.github.com"
+          push() {
+            git -C data add -A recorded_5m 2>/dev/null || true
+            git -C data commit -q -m "recorder $PHASE $SESSION $(TZ=Asia/Kolkata date +%T)" || return 0
+            git -C data push -q || { git -C data pull -q --rebase && git -C data push -q; } || echo "push failed (will retry)"
+          }
+          if [ "$PHASE" = preflight ]; then ARGS="--preflight"; else ARGS="--phase $PHASE"; fi
+          python -I -B recorder/recorder.py --data-dir data --session-date "$SESSION" $ARGS > recorder.out 2>&1 &
+          PID=$!
+          n=0
+          while kill -0 "$PID" 2>/dev/null; do
+            sleep 30; n=$((n + 30))
+            if [ "$n" -ge 1800 ]; then push; n=0; fi
+          done
+          wait "$PID"; RC=$?
+          push
+          echo "verdict=$(tail -n 1 recorder.out)" >> "$GITHUB_OUTPUT"
+          echo "recorder exit code $RC; last line: $(tail -n 1 recorder.out)"
+
+      - name: Independent verification (final phase)
+        if: steps.p.outputs.phase == 'final'
+        env:
+          SESSION: ${{ steps.p.outputs.session }}
+        run: |
+          python -I -B recorder/verify_run.py --run-dir "data/recorded_5m/$SESSION" --session-date "$SESSION" > verify.out 2>&1 || true
+          cat verify.out
+
+      - name: Summary (metadata only)
+        if: always()
+        env:
+          PHASE: ${{ steps.p.outputs.phase }}
+          SESSION: ${{ steps.p.outputs.session }}
+        run: |
+          {
+            echo "## Trial 17 recorder: $PHASE, session $SESSION"
+            echo ""
+            echo "- Recorder result: **${{ steps.rec.outputs.verdict }}**"
+            if [ -f "data/recorded_5m/$SESSION/status.json" ]; then
+              python -I -B -c "import json,sys; s=json.load(open(sys.argv[1])); print('- State: %s; requests %s; failures %s; HTTP 429 %s; final sweep %s of %s' % (s.get('state'), s.get('calls_total'), s.get('failures'), s.get('halted_429'), s.get('final_sweep_ok'), s.get('symbols')))" "data/recorded_5m/$SESSION/status.json" || true
+            fi
+            if [ -f verify.out ]; then echo "- Independent verifier: **$(grep 'INDEPENDENT VERDICT' verify.out || echo 'no verdict')**"; fi
+            echo ""
+            echo "Research recorder only: no trading, no orders. Data is stored privately."
+          } >> "$GITHUB_STEP_SUMMARY"
