@@ -5,10 +5,15 @@ name: recorder
 # Manual start from the phone: Actions -> recorder -> Run workflow -> phase.
 # No trading, no orders, no broker login. Recorded data goes ONLY to the private repo trial17-data (deploy key that
 # can write to that one repo). Public logs show metadata only (verdicts and counts), never prices.
+# GitHub's scheduler is not reliable (on 2026-12-02 no scheduled run fired at all), so: three day-phase times (a
+# duplicate run sees today's folder and skips), the day job DISPATCHES the final phase itself when it ends, and the
+# 15:13 cron stays only as a backup (a duplicate final sees RESULT.md and skips).
 on:
   schedule:
     - cron: "38 3 * * 1-5"     # 09:08 IST: day phase
-    - cron: "43 9 * * 1-5"     # 15:13 IST: final phase
+    - cron: "53 3 * * 1-5"     # 09:23 IST: day phase (backup)
+    - cron: "8 4 * * 1-5"      # 09:38 IST: day phase (backup)
+    - cron: "43 9 * * 1-5"     # 15:13 IST: final phase (backup; normally dispatched by the day job)
   workflow_dispatch:
     inputs:
       phase:
@@ -20,6 +25,7 @@ on:
 
 permissions:
   contents: read
+  actions: write               # only to dispatch the final phase of this workflow from the day job
 
 concurrency:
   group: recorder              # the two phases never overlap; a final run waits for a day run still going
@@ -34,8 +40,8 @@ jobs:
         id: p
         run: |
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then P="${{ inputs.phase }}"
-          elif [ "${{ github.event.schedule }}" = "38 3 * * 1-5" ]; then P=day
-          else P=final; fi
+          elif [ "${{ github.event.schedule }}" = "43 9 * * 1-5" ]; then P=final
+          else P=day; fi
           echo "phase=$P" >> "$GITHUB_OUTPUT"
           echo "session=$(TZ=Asia/Kolkata date +%F)" >> "$GITHUB_OUTPUT"
           echo "phase $P, session $(TZ=Asia/Kolkata date +%F), started $(TZ=Asia/Kolkata date +%T) IST"
@@ -49,15 +55,29 @@ jobs:
           ssh-key: ${{ secrets.DATA_DEPLOY_KEY }}
           path: data
 
+      - name: Skip a duplicate run
+        id: g
+        env:
+          PHASE: ${{ steps.p.outputs.phase }}
+          SESSION: ${{ steps.p.outputs.session }}
+        run: |
+          D="data/recorded_5m/$SESSION"
+          if [ "$PHASE" = day ] && [ -d "$D" ]; then echo "skip=true" >> "$GITHUB_OUTPUT"; echo "today's day phase already started: skipping";
+          elif [ "$PHASE" = final ] && [ -f "$D/RESULT.md" ]; then echo "skip=true" >> "$GITHUB_OUTPUT"; echo "today's final phase already ran: skipping";
+          else echo "skip=false" >> "$GITHUB_OUTPUT"; fi
+
       - uses: actions/setup-python@v5
+        if: steps.g.outputs.skip != 'true'
         with:
           python-version: "3.12"
 
       - name: Install pinned dependencies
+        if: steps.g.outputs.skip != 'true'
         run: python -m pip install --quiet "pandas==2.2.3" "pyarrow==18.1.0"
 
       - name: Record (pushes to the private repo every 30 minutes and at the end)
         id: rec
+        if: steps.g.outputs.skip != 'true'
         env:
           PHASE: ${{ steps.p.outputs.phase }}
           SESSION: ${{ steps.p.outputs.session }}
@@ -82,8 +102,14 @@ jobs:
           echo "verdict=$(tail -n 1 recorder.out)" >> "$GITHUB_OUTPUT"
           echo "recorder exit code $RC; last line: $(tail -n 1 recorder.out)"
 
+      - name: Dispatch the final phase (day job only)
+        if: always() && steps.p.outputs.phase == 'day' && steps.g.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run recorder.yml -R "$GITHUB_REPOSITORY" -f phase=final && echo "final phase dispatched; it waits for 15:31"
+
       - name: Independent verification (final phase)
-        if: steps.p.outputs.phase == 'final'
+        if: steps.p.outputs.phase == 'final' && steps.g.outputs.skip != 'true'
         env:
           SESSION: ${{ steps.p.outputs.session }}
         run: |
