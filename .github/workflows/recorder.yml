@@ -102,8 +102,11 @@ jobs:
           echo "verdict=$(tail -n 1 recorder.out)" >> "$GITHUB_OUTPUT"
           echo "recorder exit code $RC; last line: $(tail -n 1 recorder.out)"
 
-      - name: Dispatch the final phase (day job only)
-        if: always() && steps.p.outputs.phase == 'day' && steps.g.outputs.skip != 'true'
+      # Every day run dispatches the final phase, a skipped duplicate too: a newly queued run in the concurrency group
+      # cancels an older PENDING one, so a late duplicate day run could otherwise cancel a pending final. A duplicate
+      # final skips cleanly once RESULT.md exists.
+      - name: Dispatch the final phase (day runs only)
+        if: always() && steps.p.outputs.phase == 'day'
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh workflow run recorder.yml -R "$GITHUB_REPOSITORY" -f phase=final && echo "final phase dispatched; it waits for 15:31"
