@@ -180,6 +180,28 @@ def test_verifier_clock_rule_needs_100_references(tmp_path):
     assert line.startswith("FAIL") and "50 reference rows" in line
 
 
+def test_early_day_end_still_completes(tmp_path):
+    """v3.1: a job that starts early ends day sampling at its planned day end (here 13:00); the 15:31 sweep still
+    returns every bar, so the session can be COMPLETE; the planned end is recorded, not counted as a failure."""
+    clock = FakeClock("08:30:00")
+    v = rec.run(SESSION, clock=clock, transport=GMTTransport(clock), out_root=tmp_path / "recorded_5m", root=tmp_path,
+                phase="day", day_end="13:00:00")
+    d = tmp_path / "recorded_5m" / SESSION
+    dd = json.loads((d / "DAY_DONE.json").read_text())
+    assert v == "DAY_DONE" and dd["day_end_planned"] == "13:00:00" and dd["failures"] == 0
+    assert "planned to end at 13:00:00" in (d / "events.jsonl").read_text()
+    vf, trf, d = final(tmp_path)
+    assert vf == "COMPLETE", (d / "RESULT.md").read_text()[:800]
+    code, out = verify(d)
+    assert code == 0 and "INDEPENDENT VERDICT: COMPLETE" in out
+
+
+@pytest.mark.parametrize("bad", ["15:30:00", "08:00:00", "1300", "13:00"])
+def test_day_end_outside_the_window_is_refused(tmp_path, bad):
+    with pytest.raises(rec.HaltError):
+        rec.Run(session=SESSION, clock=FakeClock(), transport=None, out_root=tmp_path / "o", root=tmp_path, day_end=bad)
+
+
 def test_cli_refuses_a_session_that_is_not_today(monkeypatch):
     monkeypatch.setattr(sys, "argv", ["recorder.py", "--session-date", "2001-01-01", "--phase", "day", "--data-dir", "x"])
     assert rec.main() == 2

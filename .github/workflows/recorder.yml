@@ -90,6 +90,15 @@ jobs:
             git -C data push -q || { git -C data pull -q --rebase && git -C data push -q; } || echo "push failed (will retry)"
           }
           if [ "$PHASE" = preflight ]; then ARGS="--preflight"; else ARGS="--phase $PHASE"; fi
+          if [ "$PHASE" = day ]; then
+            # end day sampling by 15:00 IST or 340 minutes after this job started, whichever is earlier, so the job
+            # always ends (and dispatches the final phase) before GitHub's 355-minute limit, even if it starts early
+            END=$(date -u -d "@$(( $(date -u +%s) + 340*60 + 19800 ))" +%H:%M:%S)
+            if [ "$END" \> "15:00:00" ]; then END="15:00:00"; fi
+            if [ "$END" \< "09:16:00" ]; then END="09:16:00"; fi
+            ARGS="$ARGS --day-end $END"
+            echo "day sampling ends at $END IST"
+          fi
           python -I -B recorder/recorder.py --data-dir data --session-date "$SESSION" $ARGS > recorder.out 2>&1 &
           PID=$!
           n=0
@@ -97,10 +106,14 @@ jobs:
             sleep 30; n=$((n + 30))
             if [ "$n" -ge 1800 ]; then push; n=0; fi
           done
-          wait "$PID"; RC=$?
-          push
+          # the step runs under bash -e: a non-zero recorder exit (INCOMPLETE, DAY_HALTED, refusal) must NOT abort the
+          # step before the final push (on 2026-12-03 it did, and the 15:31 sweep was lost with the runner)
+          RC=0; wait "$PID" || RC=$?
+          push || true
+          push || true
           echo "verdict=$(tail -n 1 recorder.out)" >> "$GITHUB_OUTPUT"
           echo "recorder exit code $RC; last line: $(tail -n 1 recorder.out)"
+          exit "$RC"                 # data is already pushed; a red step still shows an INCOMPLETE/halted session honestly
 
       # Every day run dispatches the final phase, a skipped duplicate too: a newly queued run in the concurrency group
       # cancels an older PENDING one, so a late duplicate day run could otherwise cancel a pending final. A duplicate
@@ -112,7 +125,7 @@ jobs:
         run: gh workflow run recorder.yml -R "$GITHUB_REPOSITORY" -f phase=final && echo "final phase dispatched; it waits for 15:31"
 
       - name: Independent verification (final phase)
-        if: steps.p.outputs.phase == 'final' && steps.g.outputs.skip != 'true'
+        if: always() && steps.p.outputs.phase == 'final' && steps.g.outputs.skip != 'true'
         env:
           SESSION: ${{ steps.p.outputs.session }}
         run: |

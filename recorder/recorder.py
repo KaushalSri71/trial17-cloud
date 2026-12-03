@@ -240,8 +240,11 @@ class Run:
     recording: bool = False
     root: Path = guards.TRIAL17
     pit: Path = PIT
+    day_end: str = T_PAUSE                               # v3.1: end of day sampling, never after 15:00
 
     def __post_init__(self):
+        if not (len(self.day_end) == 8 and "09:16:00" <= self.day_end <= T_PAUSE):
+            raise HaltError(f"day end {self.day_end!r} must be HH:MM:SS between 09:16:00 and {T_PAUSE}")
         name = f"preflight_{self.clock.now():%Y%m%dT%H%M%S}" if self.preflight else self.session
         self.dir = guards.check_write_path(self.out_root / name, self.root)
         self.limiter = guards.RateLimiter(limit=100, window_s=1800.0, min_gap_s=DAY_GAP_S)
@@ -459,12 +462,15 @@ class Run:
         while self.clock.now() < self.at(T_START) and not self.stop_requested():
             self.status("WAITING")
             self.wait(min(30.0, (self.at(T_START) - self.clock.now()).total_seconds()))
-        if self.clock.now() >= self.at(T_PAUSE):
+        if self.clock.now() >= self.at(self.day_end):
             self.interrupted.append(f"started at {self.clock.now().isoformat(timespec='seconds')}, after the day sampling window")
             self.note(f"interruption: {self.interrupted[-1]}", "interruption")
+        if self.day_end != T_PAUSE:
+            self.note(f"day sampling planned to end at {self.day_end} (before {T_PAUSE}: the job's time limit); "
+                      "the final sweep at 15:31 still returns every bar of the day")
         self.recording = True
         self.limiter.min_gap_s = DAY_GAP_S
-        while not self.stop_requested() and self.clock.now() < self.at(T_PAUSE):
+        while not self.stop_requested() and self.clock.now() < self.at(self.day_end):
             self.sample(syms[i % len(syms)], final=False)
             i += 1
             self.status("RECORDING")
@@ -504,6 +510,7 @@ class Run:
     # -- results
     def finish_day(self, fatal: str) -> str:
         info = {"session": self.session, "finished_at": self.clock.now().isoformat(timespec="seconds"), "fatal": fatal,
+                "day_end_planned": self.day_end,
                 "requests": self.seq, "failures": len(self.failures), "halted_429": self.halted_429, "stopped": self.stopped,
                 "interrupted": self.interrupted, "symbols": len(self.symbols),
                 "other_failures": [f for f in self.failures if "HTTP" not in f]}   # HTTP failures are re-read from requests.jsonl
@@ -595,13 +602,13 @@ def _lock(path: Path) -> None:
 
 
 def run(session: str, clock=None, transport=None, out_root: Path = OUT_ROOT, preflight: bool = False, root: Path = guards.TRIAL17,
-        phase: str = "full", pit: Path = PIT) -> str:
+        phase: str = "full", pit: Path = PIT, day_end: str = T_PAUSE) -> str:
     if preflight:
         phase = "preflight"
     if phase not in ("full", "day", "final", "preflight"):
         raise HaltError(f"unknown phase {phase}")
     r = Run(session=session, clock=clock or RealClock(), transport=transport or UrllibTransport(), out_root=out_root,
-            preflight=preflight, root=root, pit=pit)
+            preflight=preflight, root=root, pit=pit, day_end=day_end)
     if phase in ("full", "day"):
         if r.dir.exists():
             raise HaltError(f"{r.dir} exists: a run for this session was already started; nothing is overwritten")
@@ -685,13 +692,15 @@ def main() -> int:
     ap.add_argument("--data-dir", default=str(DATA_DIR))
     ap.add_argument("--phase", choices=["day", "final", "full"], default="full")
     ap.add_argument("--preflight", action="store_true")
+    ap.add_argument("--day-end", default=T_PAUSE, help="v3.1: end of day sampling, HH:MM:SS, at most 15:00:00 (set by the workflow "
+                    "from the job's start so the job always ends before GitHub's time limit)")
     a = ap.parse_args()
     today = datetime.now(IST).strftime("%Y-%m-%d")
     if not a.preflight and a.session_date != today:
         print(f"session date {a.session_date} is not today ({today}); refusing")
         return 2
     out_root, pit = paths(Path(a.data_dir).resolve())
-    v = run(a.session_date, out_root=out_root, pit=pit, preflight=a.preflight, phase=a.phase)
+    v = run(a.session_date, out_root=out_root, pit=pit, preflight=a.preflight, phase=a.phase, day_end=a.day_end)
     print(v)
     return 0 if v in ("COMPLETE", "PREFLIGHT_PASS", "DAY_DONE") else 1
 
