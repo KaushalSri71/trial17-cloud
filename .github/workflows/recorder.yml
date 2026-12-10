@@ -5,15 +5,21 @@ name: recorder
 # Manual start from the phone: Actions -> recorder -> Run workflow -> phase.
 # No trading, no orders, no broker login. Recorded data goes ONLY to the private repo trial17-data (deploy key that
 # can write to that one repo). Public logs show metadata only (verdicts and counts), never prices.
-# GitHub's scheduler is not reliable (on 2026-12-02 no scheduled run fired at all), so: three day-phase times (a
-# duplicate run sees today's folder and skips), the day job DISPATCHES the final phase itself when it ends, and the
-# 15:13 cron stays only as a backup (a duplicate final sees RESULT.md and skips).
+# GitHub's scheduler is not reliable: no run on 2026-12-02, runs 38 minutes early, and crons delayed by up to ~14
+# hours (2026-12-08..10: the 15:13 cron fired at 03:03-05:51 IST the next day and blocked three sessions). So the
+# phase is decided by the IST CLOCK (.github/decide.sh), not by which cron fired: before 15:00 = day, after = final;
+# a day run before 08:45 only RELAYS (waits, then dispatches a fresh day run at ~09:05); weekends do nothing; a final
+# run with no folder for today does nothing (it never creates the folder). Many cron times = more chances that at
+# least one run arrives in time; every extra run skips cleanly. The day job DISPATCHES the final phase when it ends.
 on:
   schedule:
-    - cron: "38 3 * * 1-5"     # 09:08 IST: day phase
-    - cron: "53 3 * * 1-5"     # 09:23 IST: day phase (backup)
-    - cron: "8 4 * * 1-5"      # 09:38 IST: day phase (backup)
-    - cron: "43 9 * * 1-5"     # 15:13 IST: final phase (backup; normally dispatched by the day job)
+    - cron: "30 21 * * 0-4"    # 03:00 IST Mon-Fri: relay
+    - cron: "30 23 * * 0-4"    # 05:00 IST Mon-Fri: relay
+    - cron: "30 1 * * 1-5"     # 07:00 IST: relay
+    - cron: "38 3 * * 1-5"     # 09:08 IST: day
+    - cron: "53 3 * * 1-5"     # 09:23 IST: day (backup)
+    - cron: "8 4 * * 1-5"      # 09:38 IST: day (backup)
+    - cron: "43 9 * * 1-5"     # 15:13 IST: final (backup; normally dispatched by the day job)
   workflow_dispatch:
     inputs:
       phase:
@@ -36,17 +42,18 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 355       # GitHub's limit is 6 hours per job
     steps:
+      - uses: actions/checkout@v4
+
       - name: Decide phase and session
         id: p
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then P="${{ inputs.phase }}"
-          elif [ "${{ github.event.schedule }}" = "43 9 * * 1-5" ]; then P=final
-          else P=day; fi
-          echo "phase=$P" >> "$GITHUB_OUTPUT"
-          echo "session=$(TZ=Asia/Kolkata date +%F)" >> "$GITHUB_OUTPUT"
-          echo "phase $P, session $(TZ=Asia/Kolkata date +%F), started $(TZ=Asia/Kolkata date +%T) IST"
-
-      - uses: actions/checkout@v4
+          START=$(date -u +%s)
+          NOW=$(TZ=Asia/Kolkata date -d "@$START" +%T)
+          DOW=$(TZ=Asia/Kolkata date -d "@$START" +%u)
+          bash .github/decide.sh "${{ github.event_name }}" "${{ inputs.phase }}" "$NOW" "$DOW" | tee -a "$GITHUB_OUTPUT"
+          echo "start=$START" >> "$GITHUB_OUTPUT"
+          echo "session=$(TZ=Asia/Kolkata date -d "@$START" +%F)" >> "$GITHUB_OUTPUT"
+          echo "event ${{ github.event_name }} (${{ github.event.schedule }}), session $(TZ=Asia/Kolkata date -d "@$START" +%F), started $NOW IST"
 
       - name: Check out the private data repository
         uses: actions/checkout@v4
@@ -59,12 +66,38 @@ jobs:
         id: g
         env:
           PHASE: ${{ steps.p.outputs.phase }}
+          RELAY: ${{ steps.p.outputs.relay }}
           SESSION: ${{ steps.p.outputs.session }}
         run: |
           D="data/recorded_5m/$SESSION"
-          if [ "$PHASE" = day ] && [ -d "$D" ]; then echo "skip=true" >> "$GITHUB_OUTPUT"; echo "today's day phase already started: skipping";
-          elif [ "$PHASE" = final ] && [ -f "$D/RESULT.md" ]; then echo "skip=true" >> "$GITHUB_OUTPUT"; echo "today's final phase already ran: skipping";
-          else echo "skip=false" >> "$GITHUB_OUTPUT"; fi
+          R=false
+          if [ "$PHASE" = none ]; then S=true; echo "weekend: nothing to do";
+          elif [ "$PHASE" = day ] && [ -d "$D" ]; then S=true; echo "today's day phase already started: skipping";
+          elif [ "$PHASE" = day ] && [ "$RELAY" = true ]; then S=true; R=true; echo "too early to record: relaying to a fresh day run";
+          elif [ "$PHASE" = final ] && [ ! -d "$D" ]; then S=true; echo "no day phase ran today: nothing to finalize (no folder is created)";
+          elif [ "$PHASE" = final ] && [ -f "$D/RESULT.md" ]; then S=true; echo "today's final phase already ran: skipping";
+          else S=false; fi
+          echo "skip=$S" >> "$GITHUB_OUTPUT"
+          echo "relay=$R" >> "$GITHUB_OUTPUT"
+
+      - name: Relay (early day run waits, then dispatches a fresh day run at about 09:05 IST)
+        if: steps.g.outputs.relay == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          START: ${{ steps.p.outputs.start }}
+          SESSION: ${{ steps.p.outputs.session }}
+        run: |
+          TARGET=$(date -u -d "$SESSION 09:05:00 +0530" +%s)
+          LIMIT=$((START + 330*60))                     # stay well inside the 355-minute job limit
+          WAKE=$(( TARGET < LIMIT ? TARGET : LIMIT ))
+          WAIT=$(( WAKE - $(date -u +%s) ))
+          echo "waiting $WAIT s, until $(TZ=Asia/Kolkata date -d "@$WAKE" +%T) IST"
+          if [ "$WAIT" -gt 0 ]; then sleep "$WAIT"; fi
+          for i in 1 2 3 4 5; do
+            if gh workflow run recorder.yml -R "$GITHUB_REPOSITORY" -f phase=day; then echo "day run dispatched at $(TZ=Asia/Kolkata date +%T) IST"; exit 0; fi
+            sleep 30
+          done
+          echo "could not dispatch the day run"; exit 1
 
       - uses: actions/setup-python@v5
         if: steps.g.outputs.skip != 'true'
@@ -119,7 +152,7 @@ jobs:
       # cancels an older PENDING one, so a late duplicate day run could otherwise cancel a pending final. A duplicate
       # final skips cleanly once RESULT.md exists.
       - name: Dispatch the final phase (day runs only)
-        if: always() && steps.p.outputs.phase == 'day'
+        if: always() && steps.p.outputs.phase == 'day' && steps.g.outputs.relay != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh workflow run recorder.yml -R "$GITHUB_REPOSITORY" -f phase=final && echo "final phase dispatched; it waits for 15:31"
