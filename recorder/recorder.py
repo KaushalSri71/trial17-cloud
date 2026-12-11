@@ -93,6 +93,15 @@ def parse_ts(s, session: str) -> datetime:
     return ts
 
 
+def is_auction_placeholder(c, session: str) -> bool:
+    """Owner decision B (2026-12-11): since the NSE closing-auction change of 2026-12-07, the vendor adds a
+    15:30 candle with volume 0 and open = high = low = close. Exactly that pattern is ignored; any other
+    15:30 candle is still off the grid and rejected."""
+    return (isinstance(c, list) and len(c) >= 6 and c[0] == f"{session}T15:30:00+05:30"
+            and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in c[1:6])
+            and c[5] == 0 and c[1] == c[2] == c[3] == c[4])
+
+
 def parse_candles(body: bytes, session: str) -> list:
     """Validate an intraday response; returns [(aware ts, candle list)] or raises PayloadError."""
     try:
@@ -111,6 +120,8 @@ def parse_candles(body: bytes, session: str) -> list:
     for c in candles:
         if not isinstance(c, list) or len(c) < 6:
             raise PayloadError(f"malformed candle structure {str(c)[:80]}")
+        if is_auction_placeholder(c, session):
+            continue
         ts = parse_ts(c[0], session)
         if ts in seen:
             raise PayloadError(f"duplicate candle timestamp {c[0]}")

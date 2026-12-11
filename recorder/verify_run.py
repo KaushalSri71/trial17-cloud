@@ -71,6 +71,11 @@ def candles_of(p: Path, session):
     for c in js["data"]["candles"]:
         if not isinstance(c, list) or len(c) < 6:
             raise ValueError(f"malformed candle in {p.name}: {str(c)[:60]}")
+        # Owner decision B (2026-12-11), own implementation: skip only the 15:30 auction placeholder
+        # (volume 0, open = high = low = close). Any other 15:30 candle still fails the grid check.
+        if c[0] == f"{session}T15:30:00+05:30" and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in c[1:6]) \
+                and c[5] == 0 and c[1] == c[2] == c[3] == c[4]:
+            continue
         t = ts_ist(c[0], session)
         vals = c[1:6]
         if any(isinstance(v, bool) or not isinstance(v, (int, float)) for v in vals):

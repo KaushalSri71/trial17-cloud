@@ -92,6 +92,29 @@ def test_parser_rejects_with_a_reason(body, why):
         rec.parse_candles(body, SESSION)
 
 
+GOOD_0915 = ["2026-11-30T09:15:00+05:30", 1, 2, 0.5, 1.5, 10]
+
+
+def test_auction_placeholder_1530_is_ignored():
+    body = json.dumps({"status": "success", "data": {"candles": [
+        ["2026-11-30T15:30:00+05:30", 1.5, 1.5, 1.5, 1.5, 0], GOOD_0915]}}).encode()
+    out = rec.parse_candles(body, SESSION)
+    assert [c for _, c in out] == [GOOD_0915]
+
+
+@pytest.mark.parametrize("c", [
+    ["2026-11-30T15:30:00+05:30", 1.5, 1.5, 1.5, 1.5, 7],        # volume not zero
+    ["2026-11-30T15:30:00+05:30", 1.5, 1.6, 1.5, 1.5, 0],        # not flat
+    ["2026-11-30T15:35:00+05:30", 1.5, 1.5, 1.5, 1.5, 0],        # another time
+    ["2026-11-29T15:30:00+05:30", 1.5, 1.5, 1.5, 1.5, 0],        # another date
+    ["2026-11-30T15:30:00+05:30", "1.5", "1.5", "1.5", "1.5", 0]])
+def test_other_off_grid_candles_still_rejected(c):
+    body = json.dumps({"status": "success", "data": {"candles": [c, GOOD_0915]}}).encode()
+    with pytest.raises(rec.PayloadError):
+        rec.parse_candles(body, SESSION)
+
+
+
 def test_parser_accepts_a_good_payload():
     out = rec.parse_candles(json.dumps(GOOD).encode(), SESSION)
     assert [t.strftime("%H:%M") for t, _ in out] == ["09:20", "09:15"] and all(t.tzinfo for t, _ in out)
